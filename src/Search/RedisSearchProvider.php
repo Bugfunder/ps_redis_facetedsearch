@@ -71,6 +71,7 @@ class RedisSearchProvider implements ProductSearchProviderInterface, FacetsRende
         $psContext = $this->psFacetedSearch->getContext() ?: Context::getContext();
         $idShop = (int) ($context->getIdShop() ?: $psContext->shop->id);
         $idLang = (int) ($context->getIdLang() ?: $psContext->language->id);
+        $t0 = microtime(true);
 
         try {
             $genRaw = $this->redis->getRaw(RedisClient::keyGen($idShop));
@@ -116,7 +117,45 @@ class RedisSearchProvider implements ProductSearchProviderInterface, FacetsRende
                 $meta
             );
 
-            $this->redis->incrStat($idShop, 'hits');
+            $elapsedUs = (int) round((microtime(true) - $t0) * 1000000);
+            $qType = (string) $query->getQueryType();
+            $idCat = (int) $query->getIdCategory();
+            $facets = trim((string) $query->getEncodedFacets());
+            $hasFilters = ($facets !== '');
+            if ($qType === 'category') {
+                $scope = 'category:' . $idCat;
+            } elseif ($qType === 'manufacturer') {
+                $scope = 'manufacturer:' . (int) $query->getIdManufacturer();
+            } elseif ($qType === 'supplier') {
+                $scope = 'supplier:' . (int) $query->getIdSupplier();
+            } elseif ($qType === 'search') {
+                $searchRaw = trim((string) $query->getSearchString());
+                $searchShort = function_exists('mb_substr') ? mb_substr($searchRaw, 0, 60, 'UTF-8') : substr($searchRaw, 0, 60);
+                $scope = 'search:' . $searchShort;
+            } else {
+                $scope = $qType !== '' ? $qType : 'catalog';
+            }
+            $signature = $hasFilters ? ($scope . ' | ' . $facets) : $scope;
+            $sortObj = $query->getSortOrder();
+            $sortStr = $sortObj ? ($sortObj->getField() . ':' . $sortObj->getDirection()) : 'position:asc';
+            $facetsShort = function_exists('mb_substr') ? mb_substr($facets, 0, 140, 'UTF-8') : substr($facets, 0, 140);
+            $this->redis->recordQueryMetrics(
+                $idShop,
+                [
+                    'ts' => time(),
+                    'scope' => $scope,
+                    'type' => $qType,
+                    'id_cat' => $idCat,
+                    'facets' => $facetsShort,
+                    'sort' => $sortStr,
+                    'total' => (int) $result->getTotalProductsCount(),
+                    'ms' => round($elapsedUs / 1000, 2),
+                    'lang' => $idLang,
+                ],
+                $signature,
+                $hasFilters,
+                $elapsedUs
+            );
 
             if ((int) Configuration::get('PS_RFS_SHADOW_MODE') === 1) {
                 $this->runShadowComparison($context, $query, $result, $idShop, $idLang);

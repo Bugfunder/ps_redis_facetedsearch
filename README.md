@@ -63,6 +63,11 @@ Evaluated across a multi-shop PrestaShop 8 catalog (`1,500+` active products, he
 
 ---
 
+7. **Back Office Caching & Query Telemetry**
+   - Live BO dashboard displays cached product/combination/category counts per shop, filtered vs unfiltered hit breakdown, average Redis latency (`ms`), Top 15 Most Popular Filtered Queries, Top 15 All Queries, Last 25 Recent Queries, and a one-click **Reset Query Stats** action.
+
+---
+
 ## Installation
 
 ### Option A — Back Office ZIP Upload

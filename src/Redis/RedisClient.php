@@ -228,6 +228,26 @@ class RedisClient
         return "fs:stats:s{$idShop}";
     }
 
+    public static function keyIndexInfo(int $idShop): string
+    {
+        return "fs:info:s{$idShop}";
+    }
+
+    public static function keyRecentQueries(int $idShop): string
+    {
+        return "fs:recent:s{$idShop}";
+    }
+
+    public static function keyTopQueries(int $idShop): string
+    {
+        return "fs:topq:s{$idShop}";
+    }
+
+    public static function keyTopFilteredQueries(int $idShop): string
+    {
+        return "fs:topf:s{$idShop}";
+    }
+
     public function getRaw(string $key): ?string
     {
         $r = $this->connect();
@@ -430,6 +450,190 @@ class RedisClient
             return $out;
         } catch (Throwable $e) {
             return [];
+        }
+    }
+
+    /**
+     * Store per-shop cached catalog metadata summary (counts & last build timestamp).
+     *
+     * @param array<string, scalar> $info
+     */
+    public function setIndexInfo(int $idShop, array $info): void
+    {
+        $r = $this->connect();
+        if ($r === null) {
+            return;
+        }
+        try {
+            $payload = [];
+            foreach ($info as $k => $v) {
+                $payload[(string) $k] = (string) $v;
+            }
+            $r->hMSet(self::keyIndexInfo($idShop), $payload);
+        } catch (Throwable $e) {
+            // Non-critical telemetry
+        }
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    public function getIndexInfo(int $idShop): array
+    {
+        $r = $this->connect();
+        if ($r === null) {
+            return [];
+        }
+        try {
+            $raw = $r->hGetAll(self::keyIndexInfo($idShop));
+            if (!is_array($raw)) {
+                return [];
+            }
+            $out = [];
+            foreach ($raw as $k => $v) {
+                $out[(string) $k] = (string) $v;
+            }
+            return $out;
+        } catch (Throwable $e) {
+            return [];
+        }
+    }
+
+    /**
+     * Record hit telemetry, latency, recent query entry, and popularity rankings
+     * in a single Redis pipeline without ever failing the request.
+     *
+     * @param array<string, mixed> $entry
+     */
+    public function recordQueryMetrics(
+        int $idShop,
+        array $entry,
+        string $signature,
+        bool $hasFilters,
+        int $elapsedUs,
+        int $maxRecent = 25,
+        int $maxTop = 200
+    ): void {
+        $r = $this->connect();
+        if ($r === null) {
+            return;
+        }
+        try {
+            $sig = function_exists('mb_substr')
+                ? mb_substr($signature, 0, 180, 'UTF-8')
+                : substr($signature, 0, 180);
+            $jsonEntry = json_encode($entry, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            $recentKey = self::keyRecentQueries($idShop);
+            $topAllKey = self::keyTopQueries($idShop);
+            $topFiltKey = self::keyTopFilteredQueries($idShop);
+            $statsKey = self::keyStats($idShop);
+
+            $pipe = $r->multi(Redis::PIPELINE);
+            $pipe->hIncrBy($statsKey, 'hits', 1);
+            $pipe->hIncrBy($statsKey, $hasFilters ? 'filtered_hits' : 'unfiltered_hits', 1);
+            $pipe->hIncrBy($statsKey, 'total_us', max(0, $elapsedUs));
+            if ($jsonEntry !== false) {
+                $pipe->lPush($recentKey, $jsonEntry);
+                $pipe->lTrim($recentKey, 0, max(0, $maxRecent - 1));
+            }
+            if ($sig !== '') {
+                $pipe->zIncrBy($topAllKey, 1, $sig);
+                if ($hasFilters) {
+                    $pipe->zIncrBy($topFiltKey, 1, $sig);
+                }
+            }
+            $pipe->exec();
+
+            if ($maxTop > 0 && mt_rand(1, 50) === 1) {
+                foreach ([$topAllKey, $topFiltKey] as $zk) {
+                    if ((int) $r->zCard($zk) > $maxTop) {
+                        $r->zRemRangeByRank($zk, 0, -($maxTop + 1));
+                    }
+                }
+            }
+        } catch (Throwable $e) {
+            // Non-critical telemetry
+        }
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function getRecentQueries(int $idShop, int $limit = 25): array
+    {
+        $r = $this->connect();
+        if ($r === null || $limit <= 0) {
+            return [];
+        }
+        try {
+            $rows = $r->lRange(self::keyRecentQueries($idShop), 0, $limit - 1);
+            if (!is_array($rows)) {
+                return [];
+            }
+            $out = [];
+            foreach ($rows as $raw) {
+                if (!is_string($raw)) {
+                    continue;
+                }
+                $dec = json_decode($raw, true);
+                if (is_array($dec)) {
+                    $out[] = $dec;
+                }
+            }
+            return $out;
+        } catch (Throwable $e) {
+            return [];
+        }
+    }
+
+    /**
+     * @return array<int, array{query:string, hits:int}>
+     */
+    public function getTopQueries(int $idShop, bool $filteredOnly = false, int $limit = 15): array
+    {
+        $r = $this->connect();
+        if ($r === null || $limit <= 0) {
+            return [];
+        }
+        try {
+            $key = $filteredOnly ? self::keyTopFilteredQueries($idShop) : self::keyTopQueries($idShop);
+            $rows = $r->zRevRange($key, 0, $limit - 1, true);
+            if (!is_array($rows)) {
+                return [];
+            }
+            $out = [];
+            foreach ($rows as $q => $score) {
+                $out[] = [
+                    'query' => (string) $q,
+                    'hits' => (int) $score,
+                ];
+            }
+            return $out;
+        } catch (Throwable $e) {
+            return [];
+        }
+    }
+
+    /**
+     * Clear hit counters and recent/popular query logs without touching cached search indexes.
+     *
+     * @param array<int, int> $shopIds
+     */
+    public function resetStats(array $shopIds): void
+    {
+        $keys = [];
+        foreach ($shopIds as $idShop) {
+            $idShop = (int) $idShop;
+            if ($idShop <= 0) {
+                continue;
+            }
+            $keys[] = self::keyStats($idShop);
+            $keys[] = self::keyRecentQueries($idShop);
+            $keys[] = self::keyTopQueries($idShop);
+            $keys[] = self::keyTopFilteredQueries($idShop);
+        }
+        if ($keys !== []) {
+            $this->del($keys);
         }
     }
 

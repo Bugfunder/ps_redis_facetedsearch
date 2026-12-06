@@ -61,7 +61,7 @@ class Ps_Redis_Facetedsearch extends Module
     {
         $this->name = 'ps_redis_facetedsearch';
         $this->tab = 'front_office_features';
-        $this->version = '1.0.0';
+        $this->version = '1.1.0';
         $this->author = 'Slingomama';
         $this->need_instance = 0;
         $this->bootstrap = true;
@@ -387,6 +387,11 @@ class Ps_Redis_Facetedsearch extends Module
             $output .= $this->displayConfirmation($this->trans('Settings updated.', [], 'Admin.Notifications.Success'));
         }
 
+        if (Tools::isSubmit('submitRfsResetStats')) {
+            $this->getRedisClient()->resetStats($this->getEnabledShopIds());
+            $output .= $this->displayConfirmation('Query statistics reset.');
+        }
+
         if (Tools::isSubmit('submitRfsRebuild')) {
             try {
                 $builder = $this->getIndexBuilder();
@@ -518,6 +523,13 @@ class Ps_Redis_Facetedsearch extends Module
                         'icon' => 'process-icon-refresh',
                         'class' => 'btn btn-default pull-right',
                     ],
+                    [
+                        'type' => 'submit',
+                        'title' => 'Reset Query Stats',
+                        'name' => 'submitRfsResetStats',
+                        'icon' => 'process-icon-eraser',
+                        'class' => 'btn btn-default pull-right',
+                    ],
                 ],
             ],
         ];
@@ -552,32 +564,171 @@ class Ps_Redis_Facetedsearch extends Module
         $redis = $this->getRedisClient();
         $info = $redis->getDbInfo();
         $connected = !empty($info['connected']);
+        $esc = static function ($val): string {
+            return htmlspecialchars((string) $val, ENT_QUOTES, 'UTF-8');
+        };
         $badge = $connected
             ? '<span class="badge badge-success">Connected</span>'
-            : '<span class="badge badge-danger">Unavailable (' . htmlspecialchars((string) ($info['error'] ?? 'disconnected'), ENT_QUOTES, 'UTF-8') . ')</span>';
+            : '<span class="badge badge-danger">Unavailable (' . $esc($info['error'] ?? 'disconnected') . ')</span>';
 
+        $enabledShops = $this->getEnabledShopIds();
+        $catNameCache = [];
         $rowsHtml = '';
-        foreach ($this->getEnabledShopIds() as $idShop) {
+        $topFilteredRows = [];
+        $topAllRows = [];
+        $recentRows = [];
+
+        foreach ($enabledShops as $idShop) {
             $gen = $connected ? ($redis->getRaw(RedisClient::keyGen($idShop)) ?? '0') : '-';
             $stats = $connected ? $redis->getStats($idShop) : [];
+            $idxInfo = $connected ? $redis->getIndexInfo($idShop) : [];
+
+            $hits = (int) ($stats['hits'] ?? 0);
+            $filteredHits = (int) ($stats['filtered_hits'] ?? 0);
+            $unfilteredHits = (int) ($stats['unfiltered_hits'] ?? 0);
+            $totalUs = (int) ($stats['total_us'] ?? 0);
+            $avgMs = $hits > 0 ? sprintf('%.2f ms', ($totalUs / $hits) / 1000) : '-';
+
+            $productsCached = isset($idxInfo['products_indexed']) ? number_format((int) $idxInfo['products_indexed']) : '-';
+            $combosCached = isset($idxInfo['combinations_indexed']) ? number_format((int) $idxInfo['combinations_indexed']) : '-';
+            $catsCached = isset($idxInfo['categories_indexed']) ? number_format((int) $idxInfo['categories_indexed']) : '-';
+            $overridesCached = isset($idxInfo['price_overrides']) ? number_format((int) $idxInfo['price_overrides']) : '-';
+            $builtAt = !empty($idxInfo['built_at']) ? $idxInfo['built_at'] : '-';
+
             $rowsHtml .= sprintf(
-                '<tr><td>Shop #%d</td><td>v%s</td><td>%d</td><td>%d</td><td>%d</td><td>%d</td></tr>',
+                '<tr><td>Shop #%d</td><td>v%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d <small class="text-muted">(%d / %d)</small></td><td>%s</td><td>%d</td><td>%d</td><td>%d</td></tr>',
                 $idShop,
-                htmlspecialchars((string) $gen, ENT_QUOTES, 'UTF-8'),
-                (int) ($stats['hits'] ?? 0),
+                $esc($gen),
+                $esc($productsCached),
+                $esc($combosCached),
+                $esc($catsCached),
+                $esc($overridesCached),
+                $esc($builtAt),
+                $hits,
+                $filteredHits,
+                $unfilteredHits,
+                $esc($avgMs),
                 (int) ($stats['patches'] ?? 0),
                 (int) ($stats['fallbacks'] ?? 0),
                 (int) ($stats['errors'] ?? 0)
             );
+
+            if ($connected) {
+                foreach ($redis->getTopQueries($idShop, true, 15) as $item) {
+                    $topFilteredRows[] = ['shop' => $idShop, 'query' => $item['query'], 'hits' => $item['hits']];
+                }
+                foreach ($redis->getTopQueries($idShop, false, 15) as $item) {
+                    $topAllRows[] = ['shop' => $idShop, 'query' => $item['query'], 'hits' => $item['hits']];
+                }
+                foreach ($redis->getRecentQueries($idShop, 25) as $entry) {
+                    $entry['shop'] = $idShop;
+                    $recentRows[] = $entry;
+                }
+            }
+        }
+
+        usort($topFilteredRows, static fn(array $a, array $b): int => $b['hits'] <=> $a['hits']);
+        usort($topAllRows, static fn(array $a, array $b): int => $b['hits'] <=> $a['hits']);
+        usort($recentRows, static fn(array $a, array $b): int => ((int) ($b['ts'] ?? 0)) <=> ((int) ($a['ts'] ?? 0)));
+
+        $topFilteredRows = array_slice($topFilteredRows, 0, 15);
+        $topAllRows = array_slice($topAllRows, 0, 15);
+        $recentRows = array_slice($recentRows, 0, 25);
+
+        $buildTopTable = function (string $title, array $items) use ($redis, $esc, &$catNameCache): string {
+            $body = '';
+            foreach ($items as $it) {
+                $parts = explode(' | ', (string) $it['query'], 2);
+                $scopeLabel = $this->resolveScopeLabel($redis, (int) $it['shop'], $parts[0], $catNameCache);
+                $facetsLabel = isset($parts[1]) && $parts[1] !== '' ? $parts[1] : '(unfiltered)';
+                $body .= sprintf(
+                    '<tr><td>#%d</td><td>%s</td><td><code>%s</code></td><td><strong>%d</strong></td></tr>',
+                    (int) $it['shop'],
+                    $esc($scopeLabel),
+                    $esc($facetsLabel),
+                    (int) $it['hits']
+                );
+            }
+            if ($body === '') {
+                $body = '<tr><td colspan="4" class="text-muted">No queries recorded yet.</td></tr>';
+            }
+            return '<div class="panel">'
+                . '<div class="panel-heading"><i class="icon-bar-chart"></i> ' . $esc($title) . '</div>'
+                . '<table class="table table-striped"><thead><tr><th>Shop</th><th>Scope</th><th>Active Filters</th><th>Hits</th></tr></thead>'
+                . '<tbody>' . $body . '</tbody></table></div>';
+        };
+
+        $recentHtml = '';
+        foreach ($recentRows as $r) {
+            $sId = (int) ($r['shop'] ?? 0);
+            $tsStr = !empty($r['ts']) ? date('Y-m-d H:i:s', (int) $r['ts']) : '-';
+            $scopeStr = $this->resolveScopeLabel($redis, $sId, (string) ($r['scope'] ?? ''), $catNameCache);
+            $facetsStr = !empty($r['facets']) ? (string) $r['facets'] : '(unfiltered)';
+            $recentHtml .= sprintf(
+                '<tr><td>%s</td><td>#%d</td><td>%s</td><td><code>%s</code></td><td>%s</td><td>%d</td><td>%s ms</td></tr>',
+                $esc($tsStr),
+                $sId,
+                $esc($scopeStr),
+                $esc($facetsStr),
+                $esc((string) ($r['sort'] ?? '-')),
+                (int) ($r['total'] ?? 0),
+                $esc(sprintf('%.2f', (float) ($r['ms'] ?? 0.0)))
+            );
+        }
+        if ($recentHtml === '') {
+            $recentHtml = '<tr><td colspan="7" class="text-muted">No recent queries recorded yet.</td></tr>';
         }
 
         $memMb = round(((int) ($info['fs_bytes'] ?? 0)) / 1048576, 3);
+        $redisMemHuman = !empty($info['used_memory_human']) ? ', Redis total ' . $esc($info['used_memory_human']) : '';
 
         return '<div class="panel">'
-            . '<div class="panel-heading"><i class="icon-dashboard"></i> Redis DB ' . (int) ($info['db'] ?? 5) . ' Index Status &nbsp; ' . $badge
-            . ' &nbsp; <small>(' . (int) ($info['keys'] ?? 0) . ' keys, ' . $memMb . ' MB)</small></div>'
-            . '<table class="table"><thead><tr><th>Shop</th><th>Generation</th><th>Hits</th><th>Incremental Patches</th><th>Fallbacks</th><th>Errors</th></tr></thead>'
-            . '<tbody>' . $rowsHtml . '</tbody></table></div>';
+            . '<div class="panel-heading"><i class="icon-dashboard"></i> Redis DB ' . (int) ($info['db'] ?? 5) . ' Index & Caching Status &nbsp; ' . $badge
+            . ' &nbsp; <small>(' . (int) ($info['keys'] ?? 0) . ' keys, ' . $memMb . ' MB index' . $redisMemHuman . ')</small></div>'
+            . '<div class="table-responsive"><table class="table"><thead><tr>'
+            . '<th>Shop</th><th>Gen</th><th>Products Cached</th><th>Combos Cached</th><th>Categories</th><th>Price Overrides</th><th>Last Built</th>'
+            . '<th>Hits <small>(Filt / Base)</small></th><th>Avg ms</th><th>Patches</th><th>Fallbacks</th><th>Errors</th>'
+            . '</tr></thead><tbody>' . $rowsHtml . '</tbody></table></div></div>'
+            . '<div class="row">'
+            . '<div class="col-lg-6">' . $buildTopTable('Most Popular Filtered Queries (Top 15)', $topFilteredRows) . '</div>'
+            . '<div class="col-lg-6">' . $buildTopTable('Most Popular All Queries (Top 15)', $topAllRows) . '</div>'
+            . '</div>'
+            . '<div class="panel">'
+            . '<div class="panel-heading"><i class="icon-time"></i> Latest Queries (Last 25)</div>'
+            . '<div class="table-responsive"><table class="table table-striped"><thead><tr>'
+            . '<th>Time</th><th>Shop</th><th>Scope</th><th>Active Filters</th><th>Sort</th><th>Matches</th><th>Redis ms</th>'
+            . '</tr></thead><tbody>' . $recentHtml . '</tbody></table></div></div>';
+    }
+
+    /**
+     * Resolve category:<id> scopes to human-readable category names using cached fs:meta.
+     *
+     * @param array<int, array<int, string>> $catNameCache
+     */
+    private function resolveScopeLabel(RedisClient $redis, int $idShop, string $scope, array &$catNameCache): string
+    {
+        if (strncmp($scope, 'category:', 9) !== 0) {
+            return $scope !== '' ? $scope : '-';
+        }
+        $idCat = (int) substr($scope, 9);
+        if (!isset($catNameCache[$idShop])) {
+            $idLang = (int) (Configuration::get('PS_LANG_DEFAULT', null, null, $idShop) ?: Configuration::get('PS_LANG_DEFAULT') ?: 1);
+            $meta = $redis->get(RedisClient::keyMeta($idShop, $idLang));
+            if (!is_array($meta) && $idLang !== 1) {
+                $meta = $redis->get(RedisClient::keyMeta($idShop, 1));
+            }
+            $map = [];
+            if (is_array($meta) && isset($meta['categories']) && is_array($meta['categories'])) {
+                foreach ($meta['categories'] as $cId => $cInfo) {
+                    if (!empty($cInfo['name'])) {
+                        $map[(int) $cId] = (string) $cInfo['name'];
+                    }
+                }
+            }
+            $catNameCache[$idShop] = $map;
+        }
+        $name = $catNameCache[$idShop][$idCat] ?? '';
+        return $name !== '' ? ($name . ' (#' . $idCat . ')') : $scope;
     }
 
     private function moveProviderHookFirst(): void

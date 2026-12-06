@@ -41,7 +41,10 @@ if (isset($opts['status'])) {
         'shops' => array_combine($shops, array_map(static function (int $s) use ($redis): array {
             return [
                 'gen' => (int) ($redis->getRaw(RedisClient::keyGen($s)) ?? 0),
+                'index_info' => $redis->getIndexInfo($s),
                 'stats' => $redis->getStats($s),
+                'recent_queries' => count($redis->getRecentQueries($s, 25)),
+                'top_filtered' => $redis->getTopQueries($s, true, 5),
             ];
         }, $shops)),
     ], JSON_PRETTY_PRINT) . "\n";

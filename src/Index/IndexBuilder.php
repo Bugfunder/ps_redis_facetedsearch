@@ -81,6 +81,15 @@ class IndexBuilder
         }
 
         $elapsedMs = round((microtime(true) - $t0) * 1000, 2);
+        $this->redis->setIndexInfo($idShop, [
+            'products_indexed' => (string) count($dataset['records']),
+            'combinations_indexed' => (string) $dataset['combo_count'],
+            'price_overrides' => (string) count($dataset['price_overrides']),
+            'categories_indexed' => (string) count($exportedIdx['cat_direct'] ?? []),
+            'languages' => implode(',', $langs),
+            'elapsed_ms' => (string) $elapsedMs,
+            'built_at' => date('Y-m-d H:i:s'),
+        ]);
         return [
             "shop_id" => $idShop,
             "generation" => $newGen,
