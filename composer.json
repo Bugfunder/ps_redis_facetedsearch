@@ -1,0 +1,20 @@
+{
+  "name": "bugfunder/ps_redis_facetedsearch",
+  "description": "Redis-backed faceted search provider for PrestaShop 8/9 powered by k-samuel/faceted-search (zero core overrides)",
+  "type": "prestashop-module",
+  "license": "MIT",
+  "require": {
+    "php": ">=8.1",
+    "k-samuel/faceted-search": "^3.3"
+  },
+  "autoload": {
+    "psr-4": {
+      "PsRedisFacetedSearch\\": "src/"
+    }
+  },
+  "config": {
+    "prepend-autoloader": false,
+    "optimize-autoloader": true,
+    "platform-check": false
+  }
+}
